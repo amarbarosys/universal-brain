@@ -71,3 +71,12 @@ known-third-party = ["neuralset", "neuraltrain", "neuralfetch", "neuralbench"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
+
+[tool.uv]
+# Local fork: keep ROCm torch on this AMD box (uv run --sync would replace with CUDA).
+extra-index-url = ["https://download.pytorch.org/whl/rocm7.2"]
+index-strategy = "unsafe-best-match"
+override-dependencies = [
+  "torch==2.14.1+rocm7.2",
+  "torchvision==0.29.1+rocm7.2",
+]
