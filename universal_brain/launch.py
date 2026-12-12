@@ -201,7 +201,9 @@ def build_config(
     size: str = "base",
     stim: str | None = None,
     group: str = "default",
-    overrides: tp.Mapping[str, tp.Any] | None = None,
+    overrides: tp.Mapping[str, tp.Any]
+    | tuple[tp.Mapping[str, tp.Any], ...]
+    | None = None,
     stim_frequency: float | None = None,
     stim_decoder: str = "shared",
     decoder_depth: int | None = None,
@@ -217,7 +219,8 @@ def build_config(
     block (``ieeg.yaml``) too, in a tokenizer of its own (``<device>_highgamma``) tied
     to the device's (``PretrainedModel.tied_modalities``), each sampling half of the
     device's channels (the same number of tokens);
-    ``overrides`` set callbacks by name (``callbacks.EpochCheckpoint``)."""
+    ``overrides`` (one patch or a tuple applied in order) set callbacks by name
+    (``callbacks.EpochCheckpoint``)."""
     unknown = sorted(set(devices) - set(DEVICES))
     if not devices or unknown:
         raise ValueError(f"devices must be a non-empty subset of {DEVICES}")
@@ -235,6 +238,16 @@ def build_config(
         )
     if fmri_patches != DEFAULT_FMRI_PATCHES and "fmri" not in devices:
         raise ValueError(f"fmri_patches={fmri_patches!r} needs fmri among the devices")
+    if stim_frequency is not None:
+        if (
+            isinstance(stim_frequency, bool)
+            or not isinstance(stim_frequency, (int, float))
+            or not math.isfinite(stim_frequency)
+            or stim_frequency <= 0
+        ):
+            raise ValueError(
+                f"stim_frequency must be a positive finite number, got {stim_frequency!r}"
+            )
     if not stim and stim_frequency is not None:
         raise ValueError("stim_frequency needs stim")
     sizes = model_sizes()
@@ -316,7 +329,9 @@ def build_config(
     for tokenizer in [*device_tokenizers, *extra]:
         share_positional_embeddings(tokenizer, positional)
     if stim:
-        stim_frequency = stim_frequency or DEFAULT_STIM_FREQUENCY
+        stim_frequency = (
+            DEFAULT_STIM_FREQUENCY if stim_frequency is None else stim_frequency
+        )
         for tokenizer in stim_tokenizers.values():
             extractor = tokenizer["extractor"]
             for item in extractor.get("extractors", [extractor]):
@@ -417,7 +432,8 @@ def build_config(
         brain = config["brain_model_config"]
         decoder = config_utils.merge(brain["decoder"], overlay["decoder"])
         brain["decoders"] = {m: copy.deepcopy(decoder) for m in stim_tokenizers}
-    config = config_utils.merge(config, overrides or {})
+    patches = overrides if isinstance(overrides, tuple) else (overrides or {},)
+    config = config_utils.merge(config, *patches)
     config["callbacks"] = [
         {"name": name, **callback} for name, callback in config["callbacks"].items()
     ]
@@ -469,8 +485,8 @@ def grid_configs(name: str, overrides: tp.Mapping[str, tp.Any] | None = None) ->
     for run in grid["runs"]:
         run = dict(run)
         own = run.pop("overrides", {})
-        merged = {**grid.get("overrides", {}), **own, **(overrides or {})}
-        configs.append(build_config(**run, group=grid["group"], overrides=merged))
+        layers = (grid.get("overrides", {}), own, overrides or {})
+        configs.append(build_config(**run, group=grid["group"], overrides=layers))
     return configs
 
 
@@ -625,6 +641,22 @@ def launch(
     return running_jobs(PretrainingExperiment(**c) for c in configs)
 
 
+#: the options of one run (``--devices``), which each run of a ``--grid`` sets itself
+RUN_OPTIONS = (
+    "devices",
+    "dataset",
+    "size",
+    "stim",
+    "stim_frequency",
+    "stim_decoder",
+    "decoder_depth",
+    "balance_datasets",
+    "fmri_patches",
+    "highgamma",
+    "group",
+)
+
+
 def main(argv: tp.Sequence[str] | None = None) -> list[dict[str, tp.Any]]:
     parser = argparse.ArgumentParser(
         prog="python -m universal_brain.launch",
@@ -702,12 +734,29 @@ def main(argv: tp.Sequence[str] | None = None) -> list[dict[str, tp.Any]]:
         help="do not queue the NeuralBench evaluations after the trainings",
     )
     parser.add_argument("overrides", nargs="*", metavar="KEY=VALUE")
-    args = parser.parse_intermixed_args(argv)
+    # the run options start unset, so that those given are known, even at their default
+    unset = object()
+    args = parser.parse_intermixed_args(
+        argv, namespace=argparse.Namespace(**dict.fromkeys(RUN_OPTIONS, unset))
+    )
+    given = [
+        f"--{dest.replace('_', '-')}"
+        for dest in RUN_OPTIONS
+        if getattr(args, dest) is not unset
+    ]
+    for dest in RUN_OPTIONS:
+        if getattr(args, dest) is unset:
+            setattr(args, dest, parser.get_default(dest))
     try:
         overrides = config_utils.parse_overrides(args.overrides)
     except ValueError as error:
         parser.error(str(error))
     if args.grid is not None:
+        if given:
+            parser.error(
+                f"--grid sets the options of each of its runs, so {', '.join(given)} "
+                "would be ignored: set config keys with KEY=VALUE instead"
+            )
         configs = grid_configs(args.grid, overrides)
     elif args.devices:
         configs = [

@@ -145,6 +145,47 @@ def test_grids() -> None:
         assert data["sampling"]["train_samples"] == 3000 * batch, batch
 
 
+def test_grid_cli_override_preserves_callback_settings() -> None:
+    configs = launch.main(
+        [
+            "--grid",
+            "scaling",
+            "--print",
+            "callbacks.EpochCheckpoint={weights_only: false}",
+        ]
+    )
+    for config in configs:
+        callbacks = {c["name"]: c for c in config["callbacks"]}
+        assert callbacks["EpochCheckpoint"] == {
+            "name": "EpochCheckpoint",
+            "every_n_epochs": 5,
+            "weights_only": False,
+        }
+
+
+def test_grid_override_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+    grid = {
+        "group": "test",
+        "overrides": {
+            "optim.optimizer.kwargs.weight_decay": 0.1,
+            "callbacks.ReconstructionMonitor": "=delete=",
+        },
+        "runs": [
+            {
+                "devices": ["eeg"],
+                "overrides": {
+                    "optim.optimizer": {"=replace=": True, "name": "AdamW", "lr": 0.01},
+                },
+            }
+        ],
+    }
+    monkeypatch.setattr(launch, "grids", lambda: {"test": grid})
+    overrides = config_utils.parse_overrides(["optim.optimizer={lr: 0.02}"])
+    (config,) = launch.grid_configs("test", overrides)
+    assert config["optim"]["optimizer"] == {"name": "AdamW", "lr": 0.02}
+    assert config["callbacks"] == []
+
+
 def test_callbacks_by_name() -> None:
     overrides = {
         "callbacks.ReconstructionMonitor.modality": "meg",
@@ -190,6 +231,25 @@ def test_wsd_cooldown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert (folder / "last.ckpt").read_bytes() == checkpoint.read_bytes()
     with pytest.raises(FileExistsError):
         launch.launch(branch, resume_from=checkpoint)
+
+
+@pytest.mark.parametrize(
+    "options,named",
+    [
+        (["--size", "xtiny"], "--size"),
+        (["--size", "base"], "--size"),  # the default value, given
+        (["--devices", "meg", "--stim", "separate"], "--devices, --stim"),
+        (["--no-balance-datasets"], "--balance-datasets"),
+        (["--balance-datasets"], "--balance-datasets"),
+        (["--highgamma", "--group", "mine"], "--highgamma, --group"),
+    ],
+)
+def test_grid_rejects_run_options(
+    options: list[str], named: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        launch.main(["--grid", "scaling", *options, "--print"])
+    assert f"{named} would be ignored" in capsys.readouterr().err
 
 
 def _run_folder(config: dict[str, tp.Any]) -> Path:
@@ -409,6 +469,38 @@ def test_stim_frequency_and_decoder() -> None:
     assert len(set(names)) == len(names) == 4  # NeuralBench finds runs by name
     with pytest.raises(ValueError, match="needs stim"):
         launch.build_config(["meg"], stim_frequency=20.0)
+
+
+def test_stim_frequency_none_uses_default() -> None:
+    config = launch.build_config(["meg"], stim="fused", stim_frequency=None)
+    assert config["wandb_config"]["name"] == "meg-base-base-stim_fused_20hz_shared"
+    extractors = config["brain_model_config"]["tokenizers"]["stim"]["extractor"]
+    assert {e["frequency"] for e in extractors["extractors"]} == {20.0}
+
+
+@pytest.mark.parametrize("stim_frequency", [0.5, 2.0, 20.0, 100])
+def test_stim_frequency_preserves_positive_values(stim_frequency: float) -> None:
+    config = launch.build_config(["meg"], stim="fused", stim_frequency=stim_frequency)
+    extractors = config["brain_model_config"]["tokenizers"]["stim"]["extractor"]
+    assert {e["frequency"] for e in extractors["extractors"]} == {stim_frequency}
+    name = f"meg-base-base-stim_fused_{stim_frequency:g}hz_shared"
+    assert config["wandb_config"]["name"] == name
+
+
+@pytest.mark.parametrize(
+    "stim_frequency", [0.0, -1.0, float("nan"), float("inf"), float("-inf")]
+)
+def test_stim_frequency_rejects_non_positive_or_non_finite(
+    stim_frequency: float,
+) -> None:
+    with pytest.raises(ValueError, match="stim_frequency must be a positive finite"):
+        launch.build_config(["meg"], stim="fused", stim_frequency=stim_frequency)
+
+
+@pytest.mark.parametrize("stim_frequency", [True, False])
+def test_stim_frequency_rejects_bool(stim_frequency: bool) -> None:
+    with pytest.raises(ValueError, match="stim_frequency must be a positive finite"):
+        launch.build_config(["meg"], stim="fused", stim_frequency=stim_frequency)
 
 
 def test_highgamma() -> None:
@@ -718,3 +810,10 @@ def test_neuralbench_yamls_preprocess_as_the_pretraining(device: str) -> None:
         assert {key: positions.get(key, {}) for key in PLACEMENT_KEYS} == {
             key: pretrained.get(key) or {} for key in PLACEMENT_KEYS
         }
+
+
+def test_run_options_defaults() -> None:
+    (config,) = launch.main(["--devices", "eeg", "--print"])
+    assert config == launch.build_config(["eeg"])
+    (config,) = launch.main(["--devices", "eeg", "--size", "xtiny", "--print"])
+    assert config == launch.build_config(["eeg"], size="xtiny")
